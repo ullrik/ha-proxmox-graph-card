@@ -1,0 +1,582 @@
+
+/* Proxmox Graph Card - independent Lovelace card for Proxmox Custom VE
+ * Reads entities from the proxmoxve_custom integration and Home Assistant history.
+ * No dependency on ha-proxmox-card.
+ */
+const VERSION = "0.1.0";
+const PLATFORM = "proxmoxve_custom";
+const LEGACY_PLATFORM = "proxmoxve";
+
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const nval = (v) => { const n = Number(v); return v === null || v === undefined || v === "" || !Number.isFinite(n) ? null : n; };
+const clamp = (v) => Math.max(0, Math.min(100, v));
+
+function roleOf(e) {
+  const id = e.entity_id || "";
+  const k = String(e.translation_key || id.split(".")[1] || "").toLowerCase();
+  const tk = String(e.translation_key || "").toLowerCase();
+
+  if (tk === "memory_free_perc" || tk === "disk_free_perc") return null;
+  if (["cpu_used", "cpu"].includes(tk) || /cpu_used|(^|_)cpu(_|$)/.test(k)) return "cpu";
+  if (tk === "memory_used" || /memory_used|mem_used|(^|_)memory(_|$)/.test(k)) return "mem_used";
+  if (tk === "memory_total" || /memory_total|mem_total/.test(k)) return "mem_total";
+  if (tk === "memory_used_perc" || /memory.*(perc|usage)|mem.*perc/.test(k)) return "mem_pct";
+  if (tk === "status" || /status/.test(k)) return "status";
+
+  return null;
+}
+
+function classify(hass, cfg) {
+  if (!hass.entities || !hass.devices) return null;
+
+  const entities = Object.values(hass.entities);
+  const platform = entities.some(e => e.platform === PLATFORM) ? PLATFORM : LEGACY_PLATFORM;
+  const byDevice = {};
+
+  for (const e of entities) {
+    if (e.platform !== platform || !e.device_id || e.disabled_by || e.hidden) continue;
+
+    const role = roleOf(e);
+    if (!role) continue;
+
+    (byDevice[e.device_id] ||= {})[role] ||= e;
+  }
+
+  const out = { nodes: [], qemu: [], lxc: [] };
+
+  for (const [deviceId, roles] of Object.entries(byDevice)) {
+    const dev = hass.devices[deviceId];
+    if (!dev) continue;
+
+    const raw = dev.name_by_user || dev.name || "";
+    const model = String(dev.model || "").toLowerCase();
+    const m = raw.match(/^\s*(qemu|vm|lxc|ct|node)\b[\s_:-]*(.*)$/i);
+    
+    const prefix = (m?.[1] || "").toLowerCase();
+
+    const kind = prefix === "node" || /node/.test(model) ? "node"
+      : prefix === "lxc" || prefix === "ct" || /lxc|container/.test(model) ? "lxc"
+      : prefix === "qemu" || prefix === "vm" || /qemu|virtual/.test(model) ? "qemu" : null;
+
+    if (!kind || (!roles.cpu && !roles.status && !roles.mem_pct && !roles.mem_used)) continue;
+
+    let name = (m ? m[2] : raw).trim() || raw;
+    let vmid = "";
+
+    const match = name.match(/^(.*?)\s*\((\d+)\)\s*$/) || name.match(/^(.*?)\s+(\d{3,})$/);
+
+    if (match) {
+      name = match[1].trim() || name;
+      vmid = match[2];
+    }
+
+    if (cfg.node && kind === "node" && !raw.toLowerCase().includes(cfg.node.toLowerCase())) continue;
+
+    out[kind === "node" ? "nodes" : kind].push({
+      deviceId,
+      name,
+      vmid,
+      kind,
+      roles
+    });
+  }
+
+  const sort = (a,b) => (Number(a.vmid)||0) - (Number(b.vmid)||0) || a.name.localeCompare(b.name, undefined, {numeric:true});
+
+  out.nodes.sort((a,b)=>a.name.localeCompare(b.name));
+  out.qemu.sort(sort);
+  out.lxc.sort(sort);
+
+  return out;
+}
+
+function svgPaths(points) {
+  const W=120,H=36,N=points.length;
+
+  const xy=points.map((v,i)=>v===null?null:[
+    N<2?0:i*W/(N-1),
+    H-(clamp(v)/100)*(H-2)-1
+  ]);
+
+  let line="", area="", seg=[];
+
+  const flush=()=>{
+    if(seg.length>1){
+      const p=seg.map(([x,y])=>`${x.toFixed(1)},${y.toFixed(1)}`).join("L");
+      line+="M"+p;
+      area+=`M${seg[0][0].toFixed(1)},${H}L${p}L${seg[seg.length-1][0].toFixed(1)},${H}Z`;
+    }
+    seg=[];
+  };
+
+  for(const p of xy){
+    if(p) seg.push(p);
+    else flush();
+  }
+
+  flush();
+
+  return {line,area};
+}
+
+class ProxmoxGraphCard extends HTMLElement {
+  constructor() {
+    super();
+
+    this.attachShadow({mode:"open"});
+    this._history={};
+    this._historyKey="";
+    this._busy=false;
+
+    this.shadowRoot.innerHTML = `
+      <style>
+        :host {
+          display:block;
+          color:var(--primary-text-color)
+        }
+
+        ha-card {
+          padding:16px;
+          overflow:hidden
+        }
+
+        .heading {
+          font-size:var(--ha-font-size-xl,20px);
+          font-weight:600;
+          margin:0 0 14px
+        }
+
+        .group {
+          margin:0 0 16px
+        }
+
+        .name {
+          font-weight:600;
+          font-size:14px;
+          margin:0 0 8px;
+          display:flex;
+          gap:8px;
+          align-items:center
+        }
+
+        .kind {
+          font-size:11px;
+          color:var(--secondary-text-color);
+          font-weight:500;
+          text-transform:uppercase
+        }
+
+        .graphs {
+          display:grid;
+          grid-template-columns:repeat(2,minmax(0,1fr));
+          gap:10px
+        }
+
+        .sp {
+          min-width:0;
+          border-radius:10px;
+          background:var(--secondary-background-color);
+          padding:9px 10px
+        }
+
+        .sl {
+          display:flex;
+          justify-content:space-between;
+          gap:6px;
+          font-size:12px;
+          color:var(--secondary-text-color);
+          margin-bottom:5px
+        }
+
+        .value {
+          color:var(--primary-text-color);
+          font-weight:600
+        }
+
+        svg {
+          display:block;
+          width:100%;
+          height:44px;
+          overflow:visible
+        }
+
+        .sa {
+          fill:var(--graph-color,var(--accent-color,#03a9f4));
+          opacity:.17
+        }
+
+        .sk {
+          fill:none;
+          stroke:var(--graph-color,var(--accent-color,#03a9f4));
+          stroke-width:1.6;
+          vector-effect:non-scaling-stroke
+        }
+
+        .empty {
+          color:var(--secondary-text-color);
+          padding:12px 0
+        }
+
+        .foot {
+          font-size:11px;
+          color:var(--secondary-text-color);
+          margin-top:5px
+        }
+
+        @media(max-width:420px) {
+          .graphs {
+            grid-template-columns:1fr
+          }
+
+          .sp svg {
+            height:38px
+          }
+        }
+      </style>
+
+      <ha-card>
+        <div class="heading"></div>
+        <div class="content"></div>
+      </ha-card>
+    `;
+
+    this._heading=this.shadowRoot.querySelector(".heading");
+    this._content=this.shadowRoot.querySelector(".content");
+  }
+
+  setConfig(config) {
+    if (!config || typeof config !== "object") {
+      throw new Error("Configuration invalide");
+    }
+
+    this._cfg={
+      title:"Proxmox · Historique",
+      history_hours:24,
+      refresh_minutes:5,
+      show_nodes:true,
+      show_qemu:true,
+      show_lxc:true,
+      ...config
+    };
+
+    this._historyKey="";
+
+    if(this._hass) this._render();
+  }
+
+  set hass(hass) {
+    this._hass=hass;
+    this._render();
+  }
+
+  connectedCallback() {
+    this._timer=setInterval(
+      ()=>this._loadHistory(true),
+      Math.max(1,Number(this._cfg?.refresh_minutes)||5)*60000
+    );
+
+    if(this._hass) this._render();
+  }
+
+  disconnectedCallback() {
+    clearInterval(this._timer);
+  }
+
+  getCardSize() {
+    return Math.max(3,Math.ceil((this.offsetHeight||300)/50));
+  }
+
+  _sensorValue(entityId) {
+    return nval(this._hass?.states?.[entityId]?.state);
+  }
+
+  _memoryOverride(item) {
+    const cfg=this._cfg.memory_sensors?.[String(item.vmid)];
+
+    if(!cfg) return null;
+
+    const percent=this._sensorValue(cfg.percent);
+    const used=this._sensorValue(cfg.use);
+    const free=this._sensorValue(cfg.free);
+
+    let pct=percent;
+
+    if(pct===null && used!==null && free!==null && used+free>0) {
+      pct=used/(used+free)*100;
+    }
+
+    return {
+      pct:pct===null?null:clamp(pct),
+      used,
+      free,
+      entity:cfg.percent||cfg.use||cfg.free
+    };
+  }
+
+  _metrics(item) {
+    const h=this._hass;
+    const r=item.roles;
+    const cpuId=r.cpu?.entity_id;
+
+    const memOverride=item.kind==="qemu"
+      ?this._memoryOverride(item)
+      :null;
+
+    let memId=memOverride?.entity || r.mem_pct?.entity_id || r.mem_used?.entity_id;
+
+    let cpu=this._sensorValue(cpuId);
+
+    if(cpu!==null && cpu<=1 && h.states[cpuId]?.attributes?.unit_of_measurement==="") {
+      cpu*=100;
+    }
+
+    let ram=memOverride?.pct;
+
+    if(ram===null || ram===undefined) {
+      ram=this._sensorValue(r.mem_pct?.entity_id);
+
+      if(ram===null) {
+        const used=this._sensorValue(r.mem_used?.entity_id);
+        const total=this._sensorValue(r.mem_total?.entity_id);
+
+        ram=used!==null&&total>0?used/total*100:null;
+      }
+    }
+
+    return {
+      cpu:cpu===null?null:clamp(cpu),
+      ram:ram===null?null:clamp(ram),
+      cpuId,
+      memId
+    };
+  }
+
+  _render() {
+    if(!this._cfg||!this._hass) return;
+
+    this._heading.textContent=this._cfg.title;
+
+    const data=classify(this._hass,this._cfg);
+
+    if(!data) {
+      this._content.innerHTML='<div class="empty">Registres Home Assistant indisponibles.</div>';
+      return;
+    }
+
+    const items=[
+      ...(this._cfg.show_nodes?data.nodes:[]),
+      ...(this._cfg.show_qemu?data.qemu:[]),
+      ...(this._cfg.show_lxc?data.lxc:[])
+    ];
+
+    if(!items.length) {
+      this._content.innerHTML='<div class="empty">Aucun équipement Proxmox détecté. Vérifie que les entités de Proxmox Custom VE sont activées.</div>';
+      return;
+    }
+
+    const html=items.map(item=>{
+      const m=this._metrics(item);
+
+      const cpuPts=this._history[m.cpuId]||null;
+      const ramPts=this._history[m.memId]||null;
+
+      const cpuPath=cpuPts?svgPaths(cpuPts):{line:"",area:""};
+      const ramPath=ramPts?svgPaths(ramPts):{line:"",area:""};
+
+      const kind=item.kind==="node"?"Nœud PVE":item.kind==="qemu"?"VM":"LXC";
+
+      const ramCfg=item.kind==="qemu"&&this._cfg.memory_sensors?.[String(item.vmid)];
+
+      const cpuLabel=m.cpu===null?"—":`${m.cpu.toFixed(1)} %`;
+      const ramLabel=m.ram===null?"—":`${m.ram.toFixed(1)} %`;
+
+      return `
+        <section class="group">
+          <div class="name">
+            ${esc(item.name)}
+            ${item.vmid?` <span class="kind">#${esc(item.vmid)}</span>`:""}
+            <span class="kind">${kind}</span>
+          </div>
+
+          <div class="graphs">
+            <div class="sp">
+              <div class="sl">
+                <span>CPU · ${this._cfg.history_hours} h</span>
+                <span class="value">${cpuLabel}</span>
+              </div>
+
+              <svg viewBox="0 0 120 36" preserveAspectRatio="none">
+                <path class="sa" d="${cpuPath.area}"></path>
+                <path class="sk" d="${cpuPath.line}"></path>
+              </svg>
+            </div>
+
+            <div class="sp">
+              <div class="sl">
+                <span>RAM · ${this._cfg.history_hours} h</span>
+                <span class="value">${ramLabel}</span>
+              </div>
+
+              <svg viewBox="0 0 120 36" preserveAspectRatio="none">
+                <path class="sa" d="${ramPath.area}"></path>
+                <path class="sk" d="${ramPath.line}"></path>
+              </svg>
+
+              ${ramCfg?'<div class="foot">RAM via capteurs Home Assistant</div>':""}
+            </div>
+          </div>
+        </section>
+      `;
+    }).join("");
+
+    this._content.innerHTML=html;
+
+    this._loadHistory();
+  }
+
+  async _loadHistory(force=false) {
+    const h=this._hass;
+    const cfg=this._cfg;
+
+    if(!h?.callWS||!cfg) return;
+
+    const data=classify(h,cfg);
+
+    if(!data) return;
+
+    const items=[...data.nodes,...data.qemu,...data.lxc];
+    const ids=new Set();
+
+    for(const item of items) {
+      if(item.roles.cpu?.entity_id) {
+        ids.add(item.roles.cpu.entity_id);
+      }
+
+      const over=item.kind==="qemu"
+        ?cfg.memory_sensors?.[String(item.vmid)]
+        :null;
+
+      if(over?.percent) {
+        ids.add(over.percent);
+      }
+      else if(over?.use) {
+        ids.add(over.use);
+      }
+      else if(item.roles.mem_pct?.entity_id) {
+        ids.add(item.roles.mem_pct.entity_id);
+      }
+      else if(item.roles.mem_used?.entity_id) {
+        ids.add(item.roles.mem_used.entity_id);
+      }
+    }
+
+    const list=[...ids];
+
+    if(!list.length) return;
+
+    const hours=Math.max(1,Math.min(168,Number(cfg.history_hours)||24));
+    const key=list.sort().join("|")+"|"+hours;
+
+    if(!force&&key===this._historyKey&&Date.now()-(this._historyAt||0)<300000) {
+      return;
+    }
+
+    if(this._busy) return;
+
+    this._busy=true;
+
+    try {
+      const end=new Date();
+      const start=new Date(end.getTime()-hours*3600000);
+
+      const res=await h.callWS({
+        type:"history/history_during_period",
+        start_time:start.toISOString(),
+        end_time:end.toISOString(),
+        entity_ids:list,
+        include_start_time_state:true,
+        significant_changes_only:false,
+        minimal_response:true,
+        no_attributes:true
+      });
+
+      const N=48;
+      const t0=start.getTime();
+      const step=(end.getTime()-t0)/N;
+      const out={};
+
+      for(const id of list) {
+        const ev=(res?.[id]||[])
+          .map(e=>({
+            t:(e.lu??Date.parse(e.last_updated)/1000)*1000,
+            v:Number(e.s??e.state)
+          }))
+          .filter(e=>Number.isFinite(e.t)&&Number.isFinite(e.v))
+          .sort((a,b)=>a.t-b.t);
+
+        if(!ev.length) continue;
+
+        const pts=[];
+        let j=0;
+        let last=null;
+
+        for(let i=0;i<N;i++) {
+          const te=t0+(i+1)*step;
+          let sum=0;
+          let cnt=0;
+
+          while(j<ev.length&&ev[j].t<=te) {
+            sum+=ev[j].v;
+            cnt++;
+            last=ev[j].v;
+            j++;
+          }
+
+          pts.push(cnt?sum/cnt:last);
+        }
+
+        const state=h.states[id];
+        const unit=state?.attributes?.unit_of_measurement;
+
+        const isPercent=unit==="%"||id.endsWith("_percent")||id.endsWith("_use_percent");
+
+        out[id]=isPercent
+          ?pts.map(v=>v===null?null:clamp(v))
+          :pts;
+      }
+
+      this._history=out;
+      this._historyKey=key;
+      this._historyAt=Date.now();
+
+    } catch(err) {
+      console.warn("[proxmox-graph-card] Historique indisponible",err);
+
+    } finally {
+      this._busy=false;
+      this._renderGraphsOnly();
+    }
+  }
+
+  _renderGraphsOnly() {
+    if(!this._rendering) {
+      this._rendering=true;
+      this._render();
+      this._rendering=false;
+    }
+  }
+}
+
+if(!customElements.get("proxmox-graph-card")) {
+  customElements.define("proxmox-graph-card",ProxmoxGraphCard);
+}
+
+window.customCards=window.customCards||[];
+
+if(!window.customCards.some(c=>c.type==="proxmox-graph-card")) {
+  window.customCards.push({
+    type:"proxmox-graph-card",
+    name:"Proxmox Graph Card",
+    description:`CPU and RAM history for Proxmox nodes, VMs and LXC (v${VERSION})`
+  });
+}
