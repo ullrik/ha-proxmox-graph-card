@@ -14,7 +14,6 @@ const clamp = (v) => Math.max(0, Math.min(100, v));
 function roleOf(e) {
   const id = ent.entity_id;
   const domain = id.split(".")[0];
-  const id = e.entity_id || "";
   const k = String(e.translation_key || id.split(".")[1] || "").toLowerCase();
   const tk = String(e.translation_key || "").toLowerCase();
 
