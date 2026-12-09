@@ -3,7 +3,7 @@
  * Reads entities from the proxmoxve_custom integration and Home Assistant history.
  * No dependency on ha-proxmox-card.
  */
-const VERSION = "0.1.1";
+const VERSION = "0.1.0";
 const PLATFORM = "proxmoxve_custom";
 const LEGACY_PLATFORM = "proxmoxve";
 
@@ -16,13 +16,18 @@ function roleOf(e) {
   const k = String(e.translation_key || id.split(".")[1] || "").toLowerCase();
   const tk = String(e.translation_key || "").toLowerCase();
 
-  if (tk === "memory_free_perc" || tk === "disk_free_perc") return null;
-  if (["cpu_used", "cpu"].includes(tk) || /cpu_used|(^|_)cpu(_|$)/.test(k)) return "cpu";
-  if (tk === "memory_used" || /memory_used|mem_used|(^|_)memory(_|$)/.test(k)) return "mem_used";
-  if (tk === "memory_total" || /memory_total|mem_total/.test(k)) return "mem_total";
-  if (tk === "memory_used_perc" || /memory.*(perc|usage)|mem.*perc/.test(k)) return "mem_pct";
-  if (tk === "status" || /status/.test(k)) return "status";
-
+  if (domain === "sensor" || domain === "binary_sensor") {
+    if (/status/.test(k) && !/storage/.test(k)) return "status";
+    if (/cpu_used|(^|_)cpu(_|\s|$)/.test(k) && !/cpus/.test(k)) return "cpu";
+    if (/memory.*(perc|usage)|mem.*perc/.test(k)) return "mem_pct";
+    if (/memory_total|mem_total/.test(k)) return "mem_total";
+    if (/memory_used|mem_used|(^|_)memory(_|\s|$)/.test(k)) return "mem_used";
+    if (/disk.*(perc|usage)/.test(k)) return "disk_pct";
+    if (/disk_total/.test(k)) return "disk_total";
+    if (/disk_used|(^|_)disk(_|\s|$)/.test(k)) return "disk_used";
+    if (/uptime/.test(k)) return "uptime";
+    if (/ip_address/.test(k)) return "ip";
+  }
   return null;
 }
 
@@ -431,7 +436,7 @@ class ProxmoxGraphCard extends HTMLElement {
 
     this._content.innerHTML=html;
 
-    //this._loadHistory();
+    this._loadHistory();
   }
 
   async _loadHistory(force=false) {
