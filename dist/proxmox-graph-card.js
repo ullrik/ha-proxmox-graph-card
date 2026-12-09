@@ -3,7 +3,7 @@
  * Reads entities from the proxmoxve_custom integration and Home Assistant history.
  * No dependency on ha-proxmox-card.
  */
-const VERSION = "0.1.0";
+const VERSION = "0.1.1";
 const PLATFORM = "proxmoxve_custom";
 const LEGACY_PLATFORM = "proxmoxve";
 
@@ -431,7 +431,7 @@ class ProxmoxGraphCard extends HTMLElement {
 
     this._content.innerHTML=html;
 
-    this._loadHistory();
+    //this._loadHistory();
   }
 
   async _loadHistory(force=false) {
