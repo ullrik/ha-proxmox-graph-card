@@ -11,11 +11,11 @@ const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":
 const nval = (v) => { const n = Number(v); return v === null || v === undefined || v === "" || !Number.isFinite(n) ? null : n; };
 const clamp = (v) => Math.max(0, Math.min(100, v));
 
-function roleOf(e) {
+function roleOf(ent) {
   const id = ent.entity_id;
   const domain = id.split(".")[0];
-  const k = String(e.translation_key || id.split(".")[1] || "").toLowerCase();
-  const tk = String(e.translation_key || "").toLowerCase();
+  const k = String(ent.translation_key || id.split(".")[1] || "").toLowerCase();
+  const tk = String(ent.translation_key || "").toLowerCase();
 
   //if (tk === "memory_free_perc" || tk === "disk_free_perc") return null;
   if (domain === "sensor" || domain === "binary_sensor") {
