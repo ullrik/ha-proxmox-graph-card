@@ -14,4 +14,4 @@ memory_sensors:
     use: sensor.memory_use
     free: sensor.memory_free
     percent: sensor.memory_use_percent
-```python 
+```
