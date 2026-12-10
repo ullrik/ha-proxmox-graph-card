@@ -1,6 +1,7 @@
 # ha-proxmox-graph-card
 En complément de ha-proxmox-card pour visualiser la RAM et CPU en graphique
 
+```python 
 type: custom:proxmox-graph-card
 title: Proxmox - Surveillance
 history_hours: 24
@@ -13,3 +14,4 @@ memory_sensors:
     use: sensor.memory_use
     free: sensor.memory_free
     percent: sensor.memory_use_percent
+```python 
